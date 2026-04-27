@@ -6,14 +6,26 @@ Minimal Groovy-only reproducer extracted from
 
 ## TL;DR
 
-Under Groovy 5 with `@CompileStatic`, calling an overloaded `render(Map)` on an
-interface-typed reference silently no-ops. No exception, no warning, no log -
-the method just is not entered. The same code works fine on Groovy 4.
+Under Groovy 5 / Groovy 6 with `@CompileStatic`, calling an overloaded
+`render(Map)` on an interface-typed reference silently no-ops. No exception,
+no warning, no log - the method just is not entered. The same code works
+fine on Groovy 4.
 
 It is **not** about traits, **not** about `@Delegate`, and **not** about
-`@CompileDynamic`. It is about how Groovy 5's static compiler resolves the
+`@CompileDynamic`. It is about how Groovy 5/6's static compiler resolves the
 `render(Map<String,Object>)` overload through an interface reference at the
 call site.
+
+| Groovy version | Cases A, B, C (`render(Map)` paths) | Case D (typed positional) |
+|---|---|---|
+| 4.0.31 | PASS | PASS |
+| 5.0.5, 5.0.6-SNAPSHOT | **silent no-op** | PASS |
+| 6.0.0-SNAPSHOT | **silent no-op** (same shape, same outcome) | PASS |
+
+The same project surfaces the bug for both Grails PRs:
+
+- [apache/grails-core#15557](https://github.com/apache/grails-core/pull/15557) (Groovy 5)
+- [apache/grails-core#15558](https://github.com/apache/grails-core/pull/15558) (Groovy 6 canary)
 
 ## Background: the path from misdiagnosis to actual root cause
 
