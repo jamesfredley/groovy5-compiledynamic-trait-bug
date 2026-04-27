@@ -18,39 +18,67 @@ Default: Groovy 5.0.6-SNAPSHOT, indy=true, Java 21.
 
 Use `--rerun-tasks` to force re-execution after switching versions/flags.
 
-## Findings
+## Audit results
 
-| # | Check class | PR claim | Reproduced? | Verdict |
-|---|---|---|---|---|
-| 1 | `BytecodeCheck` | `@CompileStatic` `x instanceof Y` compiles to `checkcast` instead of `instanceof`, throwing `ClassCastException` for the false case (a6e9881ad5) | **NO** | Diagnosis is **wrong**. `javap` shows Groovy 5 emits `instanceof` bytecode correctly on 5.0.5 and 5.0.6-SNAPSHOT. The workaround "fixed" 21 GORM tests for some other reason. |
-| 2 | `ConfigObjectCheck` | ConfigObject iteration triggers dynamic property creation that recurses infinitely under Groovy 5 (NavigableMap inline comment, edb40f2628) | **NO** | Identical behaviour on Groovy 4.0.31 and Groovy 5.0.6-SNAPSHOT for keySet iteration, deep recursive iteration, deep convert to LinkedHashMap, and merge of two ConfigObjects. No StackOverflowError, no infinite recursion, no behaviour difference observed. |
-| 3 | `Slf4jCheck` | `@Slf4j` + `LogASTTransformation` triggers `VariableScopeVisitor` NPE during canonicalisation under Groovy 5 (LoggingTransformer.java inline comment, 4a2715973e) | **NO** | All three forms (`@Slf4j` + `@CompileStatic`, dynamic, with closure body) compile and run cleanly on Groovy 5.0.6-SNAPSHOT. No NPE. |
-| 4 | `InterfaceDefaultsCheck` | Interface compiled with `$getCallSiteArray()` causes `IncompatibleClassChangeError` at runtime, only when consumer is compiled with `-PgrailsIndy=false` (b8ee60d460) | **YES** | Reproduces exactly under Groovy 5.0.6-SNAPSHOT + indy=false: `IncompatibleClassChangeError: Method 'CallSite[] IConfig.$getCallSiteArray()' must be InterfaceMethodref constant`. Same code on Groovy 4.0.31 + indy=false runs cleanly. Real regression. |
-| 5 | `TraitStaticFieldsCheck` | `@CompileStatic` trait with static fields generates invalid bytecode for the `Trait$Helper` static setters under indy=false (GROOVY-11907 incomplete, 0804a4fc73) | **YES** | Reproduces exactly under Groovy 5.0.6-SNAPSHOT + indy=false: `VerifyError: get long/double overflows locals` on first instance method invocation. Same code on Groovy 4.0.31 + indy=false runs cleanly. Real regression. |
-| 6 | (parent project, root reproducer) | `@Delegate` field on a trait silently returns null under Groovy 5 (a0ee062e89, original commit message) | **NO (and yes for a different reason)** | The `@Delegate`-on-trait specific claim does not reproduce - the field is non-null on Groovy 5. The actual underlying bug is that under `@CompileStatic`, calling `render(Map<String,Object>)` against a multi-overload interface reference silently no-ops. See the parent project's README. |
+Each check was run against Groovy 4.0.31, 5.0.5, and 5.0.6-SNAPSHOT, with both
+indy=true and indy=false where the original claim mentioned indy. For each
+"NO" verdict I also reverted the workaround in the actual grails-core branch
+and ran the related tests to confirm whether the workaround is still needed.
 
-## Recommendation for the PR
+| Check | Original PR claim | Reproduces? | Verified PR action |
+|---|---|---|---|
+| `BytecodeCheck` | `@CompileStatic` `x instanceof Y` compiles to `checkcast Y` | **NO** (bytecode shows `instanceof`) | See `SmartCastCheck` for the actual bug |
+| `SmartCastCheck` | (refined claim) `@CompileStatic` incorrect smart-cast in else branch of `if (cond && !(x instanceof Y))` | **YES** | PersistentEntityCodec workaround **restored** with corrected diagnosis. Hibernate `instanceof InnerClassNode` workaround was unnecessary -> removed. BSON `resolvePropertyType` walker was unnecessary -> removed. |
+| `ConfigObjectCheck` | ConfigObject iteration triggers infinite recursion under Groovy 5 | **NO** (identical 4 vs 5) | The StackOverflowError in ConfigMapSpec is real but the merge entry point is not the culprit. Root cause is `[]` operator in `resolveConfigMapValue` mutating the ConfigObject by creating empty entries on missing-key reads (`spring`, `config`, `activate`, `on-profile`), which then re-feed the merge iteration and recurse back into the same Spring-profile probe. **NavigableMap.merge / convertConfigObjectToMap shim removed**. **GroovyConfigPropertySourceLoader.toRegularMap shim removed**. Replaced with a one-line `containsKey + get` change in `resolveConfigMapValue` plus a small `readWithoutCreating` helper for the 4 direct reads in the same method. |
+| `Slf4jCheck` | `@Slf4j` + `LogASTTransformation` triggers `VariableScopeVisitor` NPE | **NO** (compiles cleanly) | LoggingTransformer.java change was just a comment update - the actual code (manual SLF4J field injection) has been there since Grails 2.0. **Comment restored to its pre-Groovy-5 wording.** |
+| `InterfaceDefaultsCheck` | Interface with default methods + `$getCallSiteArray()` -> `IncompatibleClassChangeError` under indy=false | **YES** | ContainerGebConfiguration interface->trait conversion **kept**. Real Groovy 5 regression. |
+| `TraitStaticFieldsCheck` | `@CompileStatic` trait + static fields -> `Trait$Helper` invalid bytecode under indy=false | **YES** | ContainerSupport `@CompileDynamic` workaround **kept**. Real Groovy 5 regression and a true GROOVY-11907 follow-up. |
+| (parent project) | `@Delegate` field on a trait silently returns null under Groovy 5 | **NO (and yes for a different reason)** | `@Delegate`-on-trait specific claim does not reproduce. Actual underlying bug is at the call site: under `@CompileStatic`, calling `render(Map<String,Object>)` against a multi-overload interface reference silently no-ops. Trait -> abstract class conversion (a0ee062e89) **reverted**. Typed positional `templateRenderer.render(Resource, File, Map, boolean)` shape in `GenerateControllerCommand` **kept** (the only call shape that survives Groovy 5 in the reproducer). |
 
-The three "**NO**" rows (instanceof, ConfigObject, @Slf4j) are workarounds applied
-based on diagnoses that this audit cannot reproduce. They may still be needed
-for some other reason (the related Grails tests do fail without them, but the
-mechanism is not what the commit message claims).
+There is also a separate Groovy 5 VariableScopeVisitor NPE that surfaces during canonicalisation of certain Grails AST transformation outputs (e.g.
+`DataServiceRoutingProductDataService` in `grails-datamapping-tck`). It does
+not reproduce in `Slf4jCheck` because the simple `@Slf4j` use case does not
+trigger it. The four try/catch guards in `GrailsASTUtils`, `AstUtils`,
+`AbstractMethodDecoratingTransformation`, and the related ClosureExpression
+non-null-VariableScope guard **are kept** - reverting any of them locally
+breaks `:grails-datamapping-tck:compileGroovy` with
+`BUG! exception in phase 'canonicalization' ... unexpected NullPointerException`.
+This is upstream-fileable as a separate Groovy 5 issue but is not what
+`@Slf4j` does.
 
-The two "**YES**" rows (interface defaults + indy=false, @CompileStatic trait
-static fields + indy=false) are confirmed real regressions and the workarounds
-are justified.
+## Net effect on PR #15557
 
-Row 6 is corrected in the parent project's README and in PR #15557 itself.
+Workaround inventory before the audit -> after:
+
+- `GrailsApplicationCommand` trait -> abstract class conversion: **removed**
+- `BsonPersistentEntityCodec.resolvePropertyType` hierarchy walker: **removed**
+- `HibernateEntityTransformation` `instanceof InnerClassNode` swap: **removed**
+- `PersistentEntityCodec` ManyToMany swap: **kept** (smart-cast bug, real)
+- `NavigableMap.convertConfigObjectToMap` deep/lazy shim: **removed**, replaced with one-line targeted fix in `resolveConfigMapValue`
+- `GroovyConfigPropertySourceLoader.toRegularMap` shim: **removed**
+- `LoggingTransformer` "Groovy 5 manual injection" comment: **restored** to the pre-Groovy-5 wording (the code was always like that)
+- VariableScopeVisitor try/catch guards (4 sites) and ClosureExpression non-null-scope guard: **kept** (real Groovy 5 NPE in canonicalisation)
+- `ContainerGebConfiguration` interface -> trait: **kept** (real indy=false regression)
+- `ContainerSupport` `@CompileDynamic`: **kept** (real GROOVY-11907 follow-up)
+- All other "Groovy 5" comments updated to reflect what the audit actually verified
+
+The remaining workarounds are the minimal acceptable set for Groovy 5.0.6-SNAPSHOT.
+Each one has either:
+
+- A standalone reproducer in this repo, or
+- A specific failing-without-the-workaround test in grails-core, with the
+  exact test name and failure mode captured in the inline code comment.
 
 ## Source layout
 
 ```
 src/main/groovy/
-├── BytecodeCheck.groovy          # @CompileStatic instanceof bytecode
-├── ConfigObjectCheck.groovy      # ConfigSlurper / ConfigObject behaviour
-├── Slf4jCheck.groovy             # @Slf4j + @CompileStatic
-├── InterfaceDefaultsCheck.groovy # interface default methods + indy=false
-└── TraitStaticFieldsCheck.groovy # @CompileStatic trait static fields + indy=false
+├── BytecodeCheck.groovy          # @CompileStatic instanceof bytecode (NOT REPRODUCED)
+├── SmartCastCheck.groovy         # @CompileStatic incorrect smart-cast in else of `&& !(x instanceof Y)` (REPRODUCED)
+├── ConfigObjectCheck.groovy      # ConfigSlurper / ConfigObject behaviour (claim NOT REPRODUCED, real recursion has different root cause)
+├── Slf4jCheck.groovy             # @Slf4j + @CompileStatic (NOT REPRODUCED)
+├── InterfaceDefaultsCheck.groovy # interface default methods + indy=false (REPRODUCED)
+└── TraitStaticFieldsCheck.groovy # @CompileStatic trait static fields + indy=false (REPRODUCED)
 ```
 
 ## Versions tracked from the Grails PR

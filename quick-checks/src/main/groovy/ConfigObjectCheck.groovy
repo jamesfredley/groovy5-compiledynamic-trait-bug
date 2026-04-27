@@ -125,3 +125,45 @@ try {
 } catch (Throwable t) {
     println "  THREW: ${t.class.simpleName}: ${t.message}"
 }
+println ''
+
+// Test 6: faithful reproducer of the ConfigMapSpec 'should support merging ConfigObject maps' test
+// in grails-bootstrap. Dot-key syntax in ConfigSlurper produces a ConfigObject where the same
+// data exists under both nested and flat keys: `test.another = true` becomes BOTH config['test'].another=true
+// AND config['test.another']=true. Iterating that map and recursively merging the nested
+// ConfigObject re-encounters the flat key, which (in the SOF case) re-triggers dynamic property
+// creation that re-references the same nested ConfigObject -> infinite recursion in
+// mergeMaps -> mergeMapEntry -> mergeMaps.
+println "Test 6: Faithful ConfigMapSpec reproducer - dot key + nested ConfigObject"
+def dotKeyConfig = slurper.parse('''
+foo {
+    bar = "good"
+}
+test.another = true
+''')
+
+// Mimic the merge logic from grails-bootstrap NavigableMap (post-revert: no ConfigObject conversion)
+def merged = new LinkedHashMap()
+def mergeMaps
+def mergeEntry
+mergeMaps = { Map source ->
+    for (entry in source) {
+        mergeEntry(entry.key.toString(), entry.value)
+    }
+}
+mergeEntry = { String key, Object value ->
+    if (value instanceof Map) {
+        mergeMaps((Map) value)
+    } else {
+        merged.put(key, value)
+    }
+}
+
+try {
+    mergeMaps(dotKeyConfig)
+    println "  merged ok: ${merged}"
+} catch (StackOverflowError e) {
+    println "  THREW: StackOverflowError during merge of dot-key ConfigObject"
+} catch (Throwable t) {
+    println "  THREW: ${t.class.simpleName}: ${t.message}"
+}
