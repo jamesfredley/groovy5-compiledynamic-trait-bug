@@ -1,0 +1,38 @@
+plugins {
+    id 'groovy'
+    id 'application'
+}
+
+def groovyVersion = project.findProperty('groovyVersion') ?: '5.0.6-SNAPSHOT'
+def indyEnabled = (project.findProperty('indy') ?: 'true').toString().toBoolean()
+
+repositories {
+    mavenCentral()
+    maven {
+        url 'https://repository.apache.org/content/repositories/snapshots/'
+        mavenContent { snapshotsOnly() }
+        content { includeGroupByRegex 'org\\.apache\\.groovy.*' }
+    }
+}
+
+java {
+    toolchain { languageVersion = JavaLanguageVersion.of(21) }
+}
+
+dependencies {
+    implementation "org.apache.groovy:groovy:${groovyVersion}"
+    implementation 'org.slf4j:slf4j-api:2.0.16'
+    implementation 'org.slf4j:slf4j-simple:2.0.16'
+}
+
+application {
+    mainClass = project.findProperty('checkClass') ?: 'InstanceofCheck'
+}
+
+tasks.named('run') {
+    doFirst { println "Running ${application.mainClass.get()} on Groovy ${groovyVersion} (indy=${indyEnabled}), Java ${System.getProperty('java.version')}" }
+}
+
+tasks.withType(GroovyCompile).configureEach {
+    groovyOptions.optimizationOptions.indy = indyEnabled
+}
