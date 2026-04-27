@@ -1,0 +1,45 @@
+plugins {
+    id 'groovy'
+    id 'application'
+}
+
+// Pass -PgroovyVersion=5.0.6-SNAPSHOT (default) or 4.0.32-SNAPSHOT or 5.0.5 etc.
+def groovyVersion = project.findProperty('groovyVersion') ?: '5.0.6-SNAPSHOT'
+
+repositories {
+    mavenCentral()
+    maven {
+        url 'https://repository.apache.org/content/repositories/snapshots/'
+        content {
+            includeGroupByRegex 'org\\.apache\\.groovy.*'
+        }
+        mavenContent {
+            snapshotsOnly()
+        }
+    }
+}
+
+java {
+    toolchain {
+        languageVersion = JavaLanguageVersion.of(21)
+    }
+}
+
+dependencies {
+    implementation "org.apache.groovy:groovy:${groovyVersion}"
+    implementation "org.apache.groovy:groovy-templates:${groovyVersion}"
+}
+
+application {
+    mainClass = 'Main'
+}
+
+tasks.named('run') {
+    // Print the Groovy version we are actually running on, so the output is unambiguous.
+    doFirst {
+        println "Running with Groovy ${groovyVersion} on Java ${System.getProperty('java.version')}"
+    }
+}
+
+// Disable invokedynamic for the Groovy compiler? Default is on for Groovy 5.
+// We leave the default to mirror Grails' default classpath.
